@@ -3,6 +3,7 @@ package tools.jackson.databind.ser;
 import java.lang.annotation.Annotation;
 import java.lang.invoke.MethodHandle;
 import java.lang.invoke.MethodHandles;
+import java.lang.invoke.MethodType;
 import java.lang.reflect.Field;
 import java.util.HashMap;
 
@@ -26,7 +27,6 @@ import tools.jackson.databind.ser.impl.PropertySerializerMap;
 import tools.jackson.databind.util.Annotations;
 import tools.jackson.databind.util.ClassUtil;
 import tools.jackson.databind.util.NameTransformer;
-import tools.jackson.databind.util.internal.UnreflectHandleSupplier;
 
 import static java.lang.invoke.MethodType.methodType;
 
@@ -45,6 +45,8 @@ import static tools.jackson.databind.util.ClassUtil.sneakyThrow;
 public class BeanPropertyWriter
     extends PropertyWriter // which extends `ConcreteBeanPropertyBase`
 {
+    private static final MethodType GETTER_TYPE = methodType(Object.class, Object.class);
+
     /**
      * Marker object used to indicate "do not serialize if empty"
      */
@@ -114,10 +116,12 @@ public class BeanPropertyWriter
     protected final AnnotatedMember _member;
 
     /**
-     * Accessor method used to get property value.
-     * Wrapped in a holder since MethodHandle is not serializable.
+     * Lazily resolved accessor handle used to get property value
+     * ({@code null} for virtual properties);
+     * {@code volatile} so a racy first use is safely published (duplicate
+     * resolution is harmless, handles are equivalent).
      */
-    protected final GetterHolder _accessor = new GetterHolder();
+    protected volatile MethodHandle _accessor;
 
     /*
     /**********************************************************************
@@ -338,6 +342,7 @@ public class BeanPropertyWriter
         _declaredType = base._declaredType;
 
         _member = base._member;
+        _accessor = base._accessor;
 
         _serializer = base._serializer;
         _nullSerializer = base._nullSerializer;
@@ -363,6 +368,7 @@ public class BeanPropertyWriter
         _wrapperName = base._wrapperName;
 
         _member = base._member;
+        _accessor = base._accessor;
         _contextAnnotations = base._contextAnnotations;
         _declaredType = base._declaredType;
         _serializer = base._serializer;
@@ -409,13 +415,24 @@ public class BeanPropertyWriter
     }
 
     /**
-     * Method called to assign value serializer for property
+     * Method called to assign value serializer for property.
+     * An already assigned serializer may be replaced with another one
+     * (for example by {@link ValueSerializerModifier}), but {@code null}
+     * may never be assigned.
+     *<p>
+     * NOTE: serializer is used as-is: it will NOT be contextualized
+     * (no call to {@link ValueSerializer#createContextual}) nor resolved
+     * by the containing bean serializer. Caller is responsible for passing
+     * a fully configured serializer.
+     *<p>
+     * NOTE: before 3.3 override of non-{@code null} serializer was blocked.
+     *
+     * @throws IllegalStateException if {@code ser} is {@code null}
      */
     public void assignSerializer(ValueSerializer<Object> ser) {
-        // may need to disable check in future?
-        if ((_serializer != null) && (_serializer != ser)) {
-            throw new IllegalStateException("Cannot override _serializer: had a %s, trying to set to %s".formatted(
-                    ClassUtil.classNameOf(_serializer), ClassUtil.classNameOf(ser)));
+        if (ser == null) {
+            throw new IllegalStateException("Cannot assign `null` as _serializer (had a %s)".formatted(
+                    ClassUtil.classNameOf(_serializer)));
         }
         _serializer = ser;
     }
@@ -630,6 +647,45 @@ public class BeanPropertyWriter
         return _includeInViews;
     }
 
+    /**
+     * Accessor for the view made active while serializing the value of this
+     * property (see {@link JsonApplyView}), if any.
+     *
+     * @return View to apply; {@code JsonApplyView.NONE.class} to clear the active
+     *    view; or {@code null} if the active view is left as is
+     *
+     * @since 3.4
+     */
+    public Class<?> getApplyView() {
+        return _applyView;
+    }
+
+    /**
+     * Accessor for the serializer used for writing out {@code null} values,
+     * if any. Note that the default one is only assigned when the bean serializer
+     * is resolved (after {@link ValueSerializerModifier#changeProperties}).
+     *
+     * @return Serializer for {@code null} values, if assigned; {@code null} if not
+     *
+     * @since 3.4
+     */
+    public ValueSerializer<Object> getNullSerializer() {
+        return _nullSerializer;
+    }
+
+    /**
+     * Accessor for the value whose occurrence suppresses writing of this property
+     * (default-value suppression), if any.
+     *
+     * @return Value to suppress; {@link #MARKER_FOR_EMPTY} if "empty" values are
+     *    suppressed; or {@code null} if there is no such value
+     *
+     * @since 3.4
+     */
+    public Object getSuppressableValue() {
+        return _suppressableValue;
+    }
+
     /*
     /***********************************************************
     /* PropertyWriter methods (serialization)
@@ -695,6 +751,23 @@ public class BeanPropertyWriter
             ctxt.withActiveView(_applyView != JsonApplyView.NONE.class ? _applyView : null,
                     () -> _serialize(value, g, ctxt, actualSer));
         }
+    }
+
+    /**
+     * Method called to serialize this property when a {@link PropertyFilter} is
+     * in effect. Default implementation simply hands this writer to the filter,
+     * which decides inclusion based on the property name. Subclasses that do not
+     * map to a single output property (such as {@code AnyGetterWriter}), or that
+     * decorate another writer (such as view-based filtering), override this to
+     * route filtering appropriately.
+     *
+     * @since 3.3
+     */
+    public void serializeFilteredAsProperty(Object bean, JsonGenerator g,
+            SerializationContext ctxt, PropertyFilter filter)
+        throws Exception
+    {
+        filter.serializeAsProperty(bean, g, ctxt, this);
     }
 
     /**
@@ -786,8 +859,16 @@ public class BeanPropertyWriter
         }
     }
 
-    // @since 3.2
-    private void _serialize(Object value, JsonGenerator g, SerializationContext ctxt,
+    /**
+     * Helper method that writes the property value with this writer's type serializer
+     * (if any): the part of serialization that runs under the {@code @JsonApplyView}
+     * override. {@code protected} so that sub-classes that override
+     * {@link #serializeAsProperty} (like {@code UnwrappingBeanPropertyWriter}) can
+     * apply the same override.
+     *
+     * @since 3.2 ({@code protected} since 3.4)
+     */
+    protected void _serialize(Object value, JsonGenerator g, SerializationContext ctxt,
             ValueSerializer<Object> ser) {
         if (_typeSerializer == null) {
             ser.serialize(value, g, ctxt);
@@ -846,7 +927,7 @@ public class BeanPropertyWriter
      */
     public final Object get(Object bean) throws Exception {
         try {
-            return _accessor.get().invokeExact(bean);
+            return _accessorHandle().invokeExact(bean);
         } catch (Throwable e) {
             throw sneakyThrow(e);
         }
@@ -940,22 +1021,30 @@ public class BeanPropertyWriter
         return sb.toString();
     }
 
-    class GetterHolder extends UnreflectHandleSupplier {
-        public GetterHolder() {
-            super(methodType(Object.class, Object.class));
+    private MethodHandle _accessorHandle() throws IllegalAccessException {
+        MethodHandle h = _accessor;
+        if (h == null) {
+            h = _unreflectAccessor();
+            _accessor = h;
         }
+        return h;
+    }
 
-        @Override
-        protected MethodHandle unreflect() throws IllegalAccessException {
-            if (_member instanceof AnnotatedField) {
-                return MethodHandles.lookup().unreflectGetter((Field) _member.getMember());
-            } else if (_member instanceof AnnotatedMethod method) {
-                return MethodHandles.lookup().unreflect(method.getMember());
-            } else {
-                // 01-Dec-2014, tatu: Used to be illegal, but now explicitly allowed
-                // for virtual props
-                return null;
-            }
+    /**
+     * Note: resolved lazily, on first use, since access to non-public members
+     * is only enabled by {@link #fixAccess} which is called after construction.
+     */
+    private MethodHandle _unreflectAccessor() throws IllegalAccessException {
+        MethodHandle h;
+        if (_member instanceof AnnotatedField) {
+            h = MethodHandles.lookup().unreflectGetter((Field) _member.getMember());
+        } else if (_member instanceof AnnotatedMethod method) {
+            h = MethodHandles.lookup().unreflect(method.getMember());
+        } else {
+            // 01-Dec-2014, tatu: Used to be illegal, but now explicitly allowed
+            // for virtual props
+            return null;
         }
+        return h.asType(GETTER_TYPE);
     }
 }

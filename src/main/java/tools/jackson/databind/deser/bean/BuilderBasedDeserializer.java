@@ -99,6 +99,21 @@ public class BuilderBasedDeserializer
         _propertiesByIndex = _beanProperties.getNameMatcherProperties();
     }
 
+    /**
+     * @since 3.4
+     */
+    protected BuilderBasedDeserializer(BuilderBasedDeserializer src,
+            UnwrappedPropertyHandler unwrapHandler, PropertyBasedCreator pbCreator,
+            BeanPropertyMap renamedProperties, boolean ignoreAllUnknown,
+            NameTransformer unwrappingNameTransformer
+    ) {
+        this(src, unwrapHandler, pbCreator, renamedProperties, ignoreAllUnknown);
+        // Chain, in case `src` was itself already unwrapped (nested @JsonUnwrapped):
+        // the outer transformation is applied last, so it wraps the inner one
+        _unwrappingNameTransformer = NameTransformer.chainedTransformer(
+                unwrappingNameTransformer, src._unwrappingNameTransformer);
+    }
+
     public BuilderBasedDeserializer(BuilderBasedDeserializer src, ObjectIdReader oir) {
         super(src, oir);
         _buildMethod = src._buildMethod;
@@ -154,9 +169,12 @@ public class BuilderBasedDeserializer
             if (pbCreator != null) {
                 pbCreator = pbCreator.renameAll(ctxt, transformer);
             }
-            // and handle direct unwrapping as well:
+            // and handle direct unwrapping as well
+            // [databind#6118] Store transformer so any-setter keys can be
+            // reverse-transformed (e.g., prefix stripped).
             BeanPropertyMap props = _beanProperties.renameAll(ctxt, transformer);
-            return new BuilderBasedDeserializer(this, uwHandler, pbCreator, props, true);
+            return new BuilderBasedDeserializer(this, uwHandler, pbCreator, props, true,
+                    transformer);
         } finally { _currentlyTransforming = null; }
     }
 
@@ -265,7 +283,7 @@ public class BuilderBasedDeserializer
     {
         // common case first:
         if (p.isExpectedStartObjectToken()) {
-            if (_vanillaProcessing) {
+            if (_useVanillaProcessing(ctxt)) {
                 return finishBuild(ctxt, _vanillaDeserialize(p, ctxt));
             }
             p.nextToken();
@@ -349,11 +367,12 @@ public class BuilderBasedDeserializer
             int ix = p.nextNameMatch(_propertyNameMatcher);
             if (ix >= 0) {
                 p.nextToken();
-                SettableBeanProperty prop = _propertiesByIndex[ix];
+                // Report name as found in input (may be alias), same as `deserializeFromObject()`
+                final String currentName = p.currentName();
                 try {
-                    builder = prop.deserializeSetAndReturn(p, ctxt, builder);
+                    builder = _propertiesByIndex[ix].deserializeSetAndReturn(p, ctxt, builder);
                 } catch (Exception e) {
-                    throw wrapAndThrow(e, builder, prop.getName(), ctxt);
+                    throw wrapAndThrow(e, builder, _failedPropertyName(currentName, _propertiesByIndex[ix]), ctxt);
                 }
                 continue;
             }
@@ -412,7 +431,7 @@ public class BuilderBasedDeserializer
                 try {
                     bean = _propertiesByIndex[ix].deserializeSetAndReturn(p, ctxt, bean);
                 } catch (Exception e) {
-                    throw wrapAndThrow(e, bean, currentName, ctxt);
+                    throw wrapAndThrow(e, bean, _failedPropertyName(currentName, _propertiesByIndex[ix]), ctxt);
                 }
                 continue;
             }
@@ -493,7 +512,7 @@ public class BuilderBasedDeserializer
                     p.nextToken(); // to move to following PROPERTY_NAME/END_OBJECT
                     Object builder;
                     try {
-                        builder = creator.build(ctxt, buffer);
+                        builder = creator.build(ctxt, buffer, true);
                     } catch (Exception e) {
                         throw wrapAndThrow(e, _beanType.getRawClass(), propName, ctxt);
                     }
@@ -530,8 +549,12 @@ public class BuilderBasedDeserializer
                 continue;
             }
             // "any" property?
-            if (_anySetter != null) {
-                buffer.bufferAnyProperty(_anySetter, propName, _anySetter.deserialize(p, ctxt));
+            final String anyKey = _anySetterKey(propName);
+            if (anyKey != null) {
+                if (_skipIfAnySetterNotInView(p, ctxt, propName)) {
+                    continue;
+                }
+                buffer.bufferAnyProperty(_anySetter, anyKey, p, ctxt);
                 continue;
             }
             if (skipUnknown) {
@@ -546,10 +569,16 @@ public class BuilderBasedDeserializer
             unknown.copyCurrentStructure(p);
         }
 
+        // [databind#6357]: loop also ends on unexpected token; builder only to be
+        // constructed after actual END_OBJECT
+        if (t != JsonToken.END_OBJECT) {
+            return _handleUnexpectedWithin(p, ctxt, null);
+        }
+
         // We hit END_OBJECT, so:
         Object builder;
         try {
-            builder = creator.build(ctxt, buffer);
+            builder = creator.build(ctxt, buffer, true);
         } catch (Exception e) {
             builder = wrapInstantiationProblem(ctxt, e);
         }
@@ -576,7 +605,7 @@ public class BuilderBasedDeserializer
             }
             TokenBuffer tokens = ctxt.bufferForInputBuffering(p);
             tokens.writeStartObject();
-            return deserializeWithUnwrapped(p, ctxt, builder, tokens);
+            return deserializeWithUnwrapped(p, ctxt, builder, tokens, false);
         }
         if (_externalTypeIdHandler != null) {
             return deserializeWithExternalTypeId(p, ctxt, builder);
@@ -593,10 +622,11 @@ public class BuilderBasedDeserializer
             if (ix >= 0) {
                 p.nextToken();
                 SettableBeanProperty prop = _propertiesByIndex[ix];
+                final String currentName = p.currentName();
                 try {
                     builder = prop.deserializeSetAndReturn(p, ctxt, builder);
                 } catch (Exception e) {
-                    throw wrapAndThrow(e, builder, prop.getName(), ctxt);
+                    throw wrapAndThrow(e, builder, _failedPropertyName(currentName, prop), ctxt);
                 }
                 continue;
             }
@@ -670,10 +700,11 @@ public class BuilderBasedDeserializer
                     handleUnexpectedView(p, ctxt, prop, activeView);
                     continue;
                 }
+                final String currentName = p.currentName();
                 try {
                     bean = prop.deserializeSetAndReturn(p, ctxt, bean);
                 } catch (Exception e) {
-                    throw wrapAndThrow(e, bean, prop.getName(), ctxt);
+                    throw wrapAndThrow(e, bean, _failedPropertyName(currentName, prop), ctxt);
                 }
                 continue;
             }
@@ -728,10 +759,11 @@ public class BuilderBasedDeserializer
                     handleUnexpectedView(p, ctxt, prop, activeView);
                     continue;
                 }
+                final String currentName = p.currentName();
                 try {
                     bean = prop.deserializeSetAndReturn(p, ctxt, bean);
                 } catch (Exception e) {
-                    throw wrapAndThrow(e, bean, prop.getName(), ctxt);
+                    throw wrapAndThrow(e, bean, _failedPropertyName(currentName, prop), ctxt);
                 }
                 continue;
             }
@@ -746,7 +778,7 @@ public class BuilderBasedDeserializer
             // 29-Dec-2025: [databind#650] We can avoid buffering and passing to any props
             // 09-Mar-2026: [databind#1075] Check unwrapped properties BEFORE ignorable,
             //    so that @JsonIgnore on outer getter doesn't block unwrapped inner property
-            if (_unwrappedPropertyHandler.hasUnwrappedProperty(propName)) {
+            if (_unwrappedPropertyHandler.hasUnwrappedProperty(propName, _ignorableProps)) {
                 hasUnwrappedContent = true;
                 tokens.writeName(propName);
                 tokens.copyCurrentStructure(p);
@@ -758,26 +790,48 @@ public class BuilderBasedDeserializer
                 continue;
             }
             // how about any setter?
-            if (_anySetter == null) {
+            final String anyKey = _anySetterKey(propName);
+            if (anyKey == null) {
                 handleUnknownVanilla(p, ctxt, bean, propName);
                 continue;
             }
+            if (_skipIfAnySetterNotInView(p, ctxt, propName)) {
+                continue;
+            }
             try {
-                _anySetter.deserializeAndSet(p, ctxt, bean, propName);
+                _anySetter.deserializeAndSet(p, ctxt, bean, anyKey);
             } catch (Exception e) {
                 throw wrapAndThrow(e, bean, propName, ctxt);
             }
         }
         tokens.writeEndObject();
-        return _unwrappedPropertyHandler.processUnwrapped(p, ctxt, bean, tokens, hasUnwrappedContent);
+        return _unwrappedPropertyHandler.processUnwrappedForBuilder(p, ctxt, bean, tokens, hasUnwrappedContent);
     }
 
+    /**
+     * @deprecated Since 3.3 use
+     *    {@link #deserializeWithUnwrapped(JsonParser, DeserializationContext, Object, TokenBuffer, boolean)}
+     */
+    @Deprecated // since 3.3
     protected Object deserializeWithUnwrapped(JsonParser p,
             DeserializationContext ctxt, Object builder, TokenBuffer tokens)
         throws JacksonException
     {
+        return deserializeWithUnwrapped(p, ctxt, builder, tokens, false);
+    }
+
+    /**
+     * @param hasUnwrappedContent Whether {@code tokens} already contains unwrapped
+     *    content (buffered before the Creator completed)
+     *
+     * @since 3.3
+     */
+    protected Object deserializeWithUnwrapped(JsonParser p,
+            DeserializationContext ctxt, Object builder, TokenBuffer tokens,
+            boolean hasUnwrappedContent)
+        throws JacksonException
+    {
         final Class<?> activeView = _needViewProcesing ? ctxt.getActiveView() : null;
-        boolean hasUnwrappedContent = false;
 
         for (int ix = p.currentNameMatch(_propertyNameMatcher); ; ix = p.nextNameMatch(_propertyNameMatcher)) {
             if (ix >= 0) { // common case
@@ -787,10 +841,11 @@ public class BuilderBasedDeserializer
                     handleUnexpectedView(p, ctxt, prop, activeView);
                     continue;
                 }
+                final String currentName = p.currentName();
                 try {
                     builder = prop.deserializeSetAndReturn(p, ctxt, builder);
                 } catch (Exception e) {
-                    wrapAndThrow(e, builder, prop.getName(), ctxt);
+                    wrapAndThrow(e, builder, _failedPropertyName(currentName, prop), ctxt);
                 }
                 continue;
             }
@@ -803,7 +858,7 @@ public class BuilderBasedDeserializer
             final String propName = p.currentName();
             p.nextToken();
             // 09-Mar-2026: [databind#1075] Check unwrapped properties BEFORE ignorable
-            if (_unwrappedPropertyHandler.hasUnwrappedProperty(propName)) {
+            if (_unwrappedPropertyHandler.hasUnwrappedProperty(propName, _ignorableProps)) {
                 hasUnwrappedContent = true;
                 tokens.writeName(propName);
                 tokens.copyCurrentStructure(p);
@@ -814,14 +869,18 @@ public class BuilderBasedDeserializer
                 continue;
             }
             // how about any setter?
-            if (_anySetter == null) {
+            final String anyKey = _anySetterKey(propName);
+            if (anyKey == null) {
                 handleUnknownVanilla(p, ctxt, builder, propName);
                 continue;
             }
-            _anySetter.deserializeAndSet(p, ctxt, builder, propName);
+            if (_skipIfAnySetterNotInView(p, ctxt, propName)) {
+                continue;
+            }
+            _anySetter.deserializeAndSet(p, ctxt, builder, anyKey);
         }
         tokens.writeEndObject();
-        return _unwrappedPropertyHandler.processUnwrapped(p, ctxt, builder, tokens, hasUnwrappedContent);
+        return _unwrappedPropertyHandler.processUnwrappedForBuilder(p, ctxt, builder, tokens, hasUnwrappedContent);
     }
 
     @SuppressWarnings("resource")
@@ -866,14 +925,14 @@ public class BuilderBasedDeserializer
                     t = p.nextToken(); // to move to following FIELD_NAME/END_OBJECT
                     Object builder = null;
                     try {
-                        builder = creator.build(ctxt, buffer);
+                        builder = creator.build(ctxt, buffer, true);
                     } catch (Exception e) {
                         throw wrapAndThrow(e, _beanType.getRawClass(), propName, ctxt);
                     }
                     if (builder.getClass() != _beanType.getRawClass()) {
                         return handlePolymorphic(p, ctxt, builder, tokens);
                     }
-                    return deserializeWithUnwrapped(p, ctxt, builder, tokens);
+                    return deserializeWithUnwrapped(p, ctxt, builder, tokens, hasUnwrappedContent);
                 }
                 continue;
             }
@@ -895,7 +954,7 @@ public class BuilderBasedDeserializer
             //    inner property. Must match `deserializeWithUnwrapped()`, which this
             //    method delegates to once the Creator is complete -- otherwise the
             //    result would depend on JSON property order.
-            if (_unwrappedPropertyHandler.hasUnwrappedProperty(propName)) {
+            if (_unwrappedPropertyHandler.hasUnwrappedProperty(propName, _ignorableProps)) {
                 hasUnwrappedContent = true;
                 tokens.writeName(propName);
                 tokens.copyCurrentStructure(p);
@@ -906,23 +965,33 @@ public class BuilderBasedDeserializer
                 continue;
             }
             // how about any setter?
-            if (_anySetter == null) {
+            final String anyKey = _anySetterKey(propName);
+            if (anyKey == null) {
                 handleUnknownVanilla(p, ctxt, null, propName);
                 continue;
             }
-            buffer.bufferAnyProperty(_anySetter, propName, _anySetter.deserialize(p, ctxt));
+            if (_skipIfAnySetterNotInView(p, ctxt, propName)) {
+                continue;
+            }
+            buffer.bufferAnyProperty(_anySetter, anyKey, p, ctxt);
         }
+        // [databind#6357]: loop also ends on unexpected token; must not finalize
+        // buffered properties
+        if (t != JsonToken.END_OBJECT) {
+            return _handleUnexpectedWithin(p, ctxt, null);
+        }
+
         tokens.writeEndObject();
 
         // We hit END_OBJECT, so:
         Object builder = null;
         try {
-            builder = creator.build(ctxt, buffer);
+            builder = creator.build(ctxt, buffer, true);
         } catch (Exception e) {
             return wrapInstantiationProblem(ctxt, e);
 
         }
-        return _unwrappedPropertyHandler.processUnwrapped(p, ctxt, builder, tokens, hasUnwrappedContent);
+        return _unwrappedPropertyHandler.processUnwrappedForBuilder(p, ctxt, builder, tokens, hasUnwrappedContent);
     }
 
     /*
@@ -952,17 +1021,18 @@ public class BuilderBasedDeserializer
                 SettableBeanProperty prop = _propertiesByIndex[ix];
                 JsonToken t = p.nextToken();
                 // May have property AND be used as external type id:
-                if (t.isScalarValue()) {
+                if ((t != null) && t.isScalarValue()) {
                     ext.handleTypePropertyValue(p, ctxt, p.currentName(), bean);
                 }
                 if (activeView != null && !prop.visibleInView(activeView)) {
                     handleUnexpectedView(p, ctxt, prop, activeView);
                     continue;
                 }
+                final String currentName = p.currentName();
                 try {
                     bean = prop.deserializeSetAndReturn(p, ctxt, bean);
                 } catch (Exception e) {
-                    throw wrapAndThrow(e, bean, prop.getName(), ctxt);
+                    throw wrapAndThrow(e, bean, _failedPropertyName(currentName, prop), ctxt);
                 }
                 continue;
             }
@@ -985,9 +1055,13 @@ public class BuilderBasedDeserializer
                 continue;
             }
             // if not, the usual fallback handling:
-            if (_anySetter != null) {
+            final String anyKey = _anySetterKey(propName);
+            if (anyKey != null) {
+                if (_skipIfAnySetterNotInView(p, ctxt, propName)) {
+                    continue;
+                }
                 try {
-                    _anySetter.deserializeAndSet(p, ctxt, bean, propName);
+                    _anySetter.deserializeAndSet(p, ctxt, bean, anyKey);
                 } catch (Exception e) {
                     throw wrapAndThrow(e, bean, propName, ctxt);
                 }
@@ -1020,13 +1094,15 @@ public class BuilderBasedDeserializer
 
     /**
      * Method called if an unexpected token (other then <code>FIELD_NAME</code>)
-     * is found after POJO has been instantiated and partially bound.
+     * is found after POJO has been instantiated and partially bound; or,
+     * with Creator-based construction, before instantiation
+     * (in which case {@code beanOrBuilder} is {@code null}).
      *
      * @since 3.0
      */
     protected Object _handleUnexpectedWithin(JsonParser p,
             DeserializationContext ctxt, Object beanOrBuilder) throws JacksonException
     {
-        return ctxt.handleUnexpectedToken(getValueType(ctxt), p);
+        return _reportUnexpectedWithinObject(p, ctxt);
     }
 }

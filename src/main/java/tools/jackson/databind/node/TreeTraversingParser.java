@@ -58,7 +58,7 @@ public class TreeTraversingParser
     public TreeTraversingParser(JsonNode n) { this(n, ObjectReadContext.empty()); }
 
     public TreeTraversingParser(JsonNode n, ObjectReadContext readContext) {
-        this(n, readContext, null);
+        this(n, readContext, (TokenStreamContext) null);
     }
 
     /**
@@ -80,7 +80,43 @@ public class TreeTraversingParser
     public TreeTraversingParser(JsonNode n, ObjectReadContext readContext,
             TokenStreamContext parentContext)
     {
-        super(readContext);
+        this(n, readContext, parentContext, readContext.streamReadConstraints());
+    }
+
+    /**
+     * Constructor for cases where {@link StreamReadConstraints} to apply come
+     * from a source other than the {@link ObjectReadContext} given: typically
+     * a format backend that parses its input into a tree and then exposes it
+     * through this parser (like TOML backend), and needs constraints of its
+     * {@link TokenStreamFactory} applied, the same way streaming parsers apply
+     * constraints of their {@code IOContext} regardless of read context.
+     *
+     * @param n Tree to traverse
+     * @param readContext Read context to use
+     * @param constraints Constraints to apply (both for {@link #streamReadConstraints()}
+     *    and for token count validation); must not be {@code null}. Passing
+     *    {@code readContext.streamReadConstraints()} is equivalent to using
+     *    {@link #TreeTraversingParser(JsonNode, ObjectReadContext)}
+     *
+     * @since 3.3
+     */
+    public TreeTraversingParser(JsonNode n, ObjectReadContext readContext,
+            StreamReadConstraints constraints)
+    {
+        this(n, readContext, null, constraints);
+    }
+
+    /**
+     * Constructor that combines {@link #TreeTraversingParser(JsonNode, ObjectReadContext, TokenStreamContext)}
+     * and {@link #TreeTraversingParser(JsonNode, ObjectReadContext, StreamReadConstraints)}.
+     * As with the latter, {@code constraints} must not be {@code null}.
+     *
+     * @since 3.3
+     */
+    public TreeTraversingParser(JsonNode n, ObjectReadContext readContext,
+            TokenStreamContext parentContext, StreamReadConstraints constraints)
+    {
+        super(readContext, constraints);
         _source = n;
         _nodeCursor = new NodeCursor.RootCursor(n, parentContext);
     }
@@ -320,7 +356,12 @@ public class TreeTraversingParser
 
     @Override
     public BigInteger getBigIntegerValue() throws InputCoercionException {
-        return currentNumericNode(NR_BIGINT).bigIntegerValue();
+        final NumericNode node = (NumericNode) currentNumericNode(NR_BIGINT);
+        if (node.isNaN()) {
+            throw _constructInputCoercion("Non-finite value cannot be converted to `BigInteger`",
+                    currentToken(), BigInteger.class);
+        }
+        return node.asBigInteger();
     }
 
     @Override
@@ -339,37 +380,12 @@ public class TreeTraversingParser
     }
 
     @Override
-    public short getShortValue() throws InputCoercionException {
-        final NumericNode node = (NumericNode) currentNumericNode(NR_INT);
-        if (!node.canConvertToShort()) {
-            String desc = _longIntegerDesc(node.asString());
-            if (!node.canConvertToExactIntegral()) {
-                throw _constructInputCoercion("Numeric value (%s) of `%s` has fractional part; cannot convert to `short`".formatted(
-                        desc, node.getClass().getSimpleName()),
-                    node.asToken(), Integer.TYPE);
-            }
-            // otherwise assume range overflow
-            _reportOverflowShort(desc, currentToken());
-        }
-        return node.shortValue();
-    }
-
-    @Override
     public int getIntValue() throws InputCoercionException {
         final NumericNode node = (NumericNode) currentNumericNode(NR_INT);
-        if (!node.canConvertToInt()) {
-            // [databind#5309] Misleading exception message for DoubleNode to `int` value conversion
-            if (!node.canConvertToExactIntegral()) {
-                throw _constructInputCoercion("Numeric value (%s) of `%s` has fractional part; cannot convert to `int`".formatted(
-                        _longIntegerDesc(node.asString()),
-                        node.getClass().getSimpleName()
-                ),
-                        node.asToken(), Integer.TYPE);
-            }
-            // otherwise assume range overflow
+        if (!node.inIntRange()) {
             _reportOverflowInt();
         }
-        return node.intValue();
+        return node._asIntValueUnchecked();
     }
 
     @Override
@@ -397,19 +413,10 @@ public class TreeTraversingParser
     @Override
     public long getLongValue() throws InputCoercionException {
         final NumericNode node = (NumericNode) currentNumericNode(NR_LONG);
-        if (!node.canConvertToLong()) {
-            // [databind#5309] Misleading exception message for DoubleNode to `long` value conversion
-            if (!node.canConvertToExactIntegral()) {
-                throw _constructInputCoercion("Numeric value (%s) of `%s` has fractional part; cannot convert to `long`".formatted(
-                        _longIntegerDesc(node.asString()),
-                        node.getClass().getSimpleName()
-                ),
-                        node.asToken(), Long.TYPE);
-            }
-            // otherwise assume range overflow
+        if (!node.inLongRange()) {
             _reportOverflowLong();
         }
-        return node.longValue();
+        return node._asLongValueUnchecked();
     }
 
     @Override

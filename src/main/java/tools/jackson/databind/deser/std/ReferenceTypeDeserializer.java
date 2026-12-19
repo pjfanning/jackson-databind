@@ -1,5 +1,6 @@
 package tools.jackson.databind.deser.std;
 
+import java.util.List;
 import java.util.Set;
 
 import tools.jackson.core.JacksonException;
@@ -75,7 +76,6 @@ public abstract class ReferenceTypeDeserializer<T>
     // [databind#2736]: look through ReferenceType wrapper so that `@JsonUnwrapped`
     //   applied to a reference-typed property (e.g. Optional<Child>) delegates
     //   unwrapping support to the referenced value's deserializer.
-    @SuppressWarnings("unchecked")
     @Override
     public ValueDeserializer<T> unwrappingDeserializer(DeserializationContext ctxt,
             NameTransformer unwrapper) {
@@ -98,9 +98,30 @@ public abstract class ReferenceTypeDeserializer<T>
         }
     }
 
+    @Override // @since 3.4
+    public void collectAllPropertyNamesTo(Set<String> names,
+            List<NameTransformer> acceptAllTransformers) {
+        if (_valueDeserializer != null) {
+            _valueDeserializer.collectAllPropertyNamesTo(names, acceptAllTransformers);
+        }
+    }
+
+    @Override // @since 3.4
+    public NameTransformer getUnwrappingNameTransformer() {
+        return (_valueDeserializer == null) ? null
+                : _valueDeserializer.getUnwrappingNameTransformer();
+    }
+
     @Override
     public boolean hasAnySetter() {
         return (_valueDeserializer != null) && _valueDeserializer.hasAnySetter();
+    }
+
+    @Override // @since 3.4
+    public void collectCaseInsensitivePropertyNamesTo(Set<String> names) {
+        if (_valueDeserializer != null) {
+            _valueDeserializer.collectCaseInsensitivePropertyNamesTo(names);
+        }
     }
 
     /*
@@ -240,8 +261,8 @@ public abstract class ReferenceTypeDeserializer<T>
         Object contents;
         // 26-Oct-2016, tatu: first things first; see if we should be able to merge:
         Boolean B = _valueDeserializer.supportsUpdate(ctxt.getConfig());
-        // if explicitly stated that merge won't work...
-        if (B.equals(Boolean.FALSE) ||  (_valueTypeDeserializer != null)) {
+        // if explicitly stated that merge won't work... (`null` means "may be possible")
+        if (Boolean.FALSE.equals(B) ||  (_valueTypeDeserializer != null)) {
             contents = (_valueTypeDeserializer == null)
                     ? _valueDeserializer.deserialize(p, ctxt)
                     : _valueDeserializer.deserializeWithType(p, ctxt, _valueTypeDeserializer);

@@ -313,15 +313,18 @@ public class PropertyValueBuffer
             return _context.findInjectableValue(prop.getInjectableValueId(),
                     prop, null, injection.getOptional(), injection.getUseInput());
         }
-        // Second: required?
-        if (prop.isRequired()) {
-            _context.reportInputMismatch(prop, "Missing required creator property '%s' (index %d)",
-                    prop.getName(), prop.getCreatorIndex());
-        }
-        if (_context.isEnabled(DeserializationFeature.FAIL_ON_MISSING_CREATOR_PROPERTIES)) {
-            _context.reportInputMismatch(prop,
-                    "Missing creator property '%s' (index %d); `DeserializationFeature.FAIL_ON_MISSING_CREATOR_PROPERTIES` enabled",
-                    prop.getName(), prop.getCreatorIndex());
+        // Second: required? (ignorable Creator properties are never bound from input,
+        // so cannot be "missing")
+        if (!prop.isIgnorable()) {
+            if (prop.isRequired()) {
+                _context.reportInputMismatch(prop, "Missing required creator property '%s' (index %d)",
+                        prop.getName(), prop.getCreatorIndex());
+            }
+            if (_context.isEnabled(DeserializationFeature.FAIL_ON_MISSING_CREATOR_PROPERTIES)) {
+                _context.reportInputMismatch(prop,
+                        "Missing creator property '%s' (index %d); `DeserializationFeature.FAIL_ON_MISSING_CREATOR_PROPERTIES` enabled",
+                        prop.getName(), prop.getCreatorIndex());
+            }
         }
         try {
             // Third: NullValueProvider? (22-Sep-2019, [databind#2458])
@@ -470,6 +473,16 @@ public class PropertyValueBuffer
         _buffered = new PropertyValue.Any(_buffered, value, prop, propName);
     }
 
+    /**
+     * @since 3.3
+     */
+    public void bufferAnyProperty(SettableAnyProperty prop, String propName,
+            JsonParser p, DeserializationContext ctxt) throws JacksonException {
+        if (!prop.skipValue(p, ctxt, propName)) {
+            bufferAnyProperty(prop, propName, prop.deserialize(p, ctxt));
+        }
+    }
+
     public void bufferMapProperty(Object key, Object value) {
         _buffered = new PropertyValue.Map(_buffered, value, key);
     }
@@ -483,6 +496,16 @@ public class PropertyValueBuffer
             _anyParamBufferedTail.next = newEntry;
         }
         _anyParamBufferedTail = newEntry;
+    }
+
+    /**
+     * @since 3.3
+     */
+    public void bufferAnyParameterProperty(SettableAnyProperty prop, String propName,
+            JsonParser p, DeserializationContext ctxt) throws JacksonException {
+        if (!prop.skipValue(p, ctxt, propName)) {
+            bufferAnyParameterProperty(prop, propName, prop.deserialize(p, ctxt));
+        }
     }
 
     public void bufferMergingProperty(SettableBeanProperty prop, TokenBuffer buffered) {

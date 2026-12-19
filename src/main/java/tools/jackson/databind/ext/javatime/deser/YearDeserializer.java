@@ -27,6 +27,7 @@ import tools.jackson.core.JsonToken;
 import tools.jackson.core.StreamReadCapability;
 import tools.jackson.core.io.NumberInput;
 import tools.jackson.databind.DeserializationContext;
+import tools.jackson.databind.ext.javatime.util.IsoDateTimeParser;
 import tools.jackson.databind.ext.javatime.DateTimeParseException;
 
 /**
@@ -82,7 +83,10 @@ public class YearDeserializer extends JSR310DateTimeDeserializerBase<Year>
     {
         JsonToken t = p.currentToken();
         if (t == JsonToken.VALUE_STRING) {
-            return _fromString(p, ctxt, p.getString());
+            Year result = (_formatter == null)
+                    ? _fromTextBuffer(p, YearDeserializer.class, IsoDateTimeParser::parseYear)
+                    : null;
+            return (result != null) ? result : _fromString(p, ctxt, p.getString());
         }
         if (t == JsonToken.VALUE_NUMBER_INT) {
             return _fromNumber(ctxt, p.getIntValue());
@@ -118,11 +122,22 @@ public class YearDeserializer extends JSR310DateTimeDeserializerBase<Year>
         // 30-Sep-2020: Should allow use of "Timestamp as String" for XML/CSV
         if (ctxt.isEnabled(StreamReadCapability.UNTYPED_SCALARS)
                 && _isValidTimestampString(string)) {
-            return _fromNumber(ctxt, NumberInput.parseInt(string));
+            // 07-Aug-2026, tatu: `_isValidTimestampString()` only verifies value
+            //    fits in 64-bit `long` but `Year` needs 32-bit `int`: let values
+            //    out of `int` range fall through to regular textual parsing so
+            //    failure is reported as `DateTimeException` and not as
+            //    (unchecked, non-Jackson) `NumberFormatException`
+            try {
+                return _fromNumber(ctxt, NumberInput.parseInt(string));
+            } catch (NumberFormatException e) {
+                // fall through
+            }
         }
         try {
             if (_formatter == null) {
-                return Year.parse(string);
+                // Optimized handling for common valid cases; `null` for anything else
+                Year result = IsoDateTimeParser.parseYear(string);
+                return (result != null) ? result : Year.parse(string);
             }
             return Year.parse(string, _formatter);
         } catch (DateTimeException e) {

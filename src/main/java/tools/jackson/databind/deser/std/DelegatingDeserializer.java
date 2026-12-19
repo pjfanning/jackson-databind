@@ -1,6 +1,7 @@
 package tools.jackson.databind.deser.std;
 
 import java.util.Collection;
+import java.util.List;
 import java.util.Objects;
 import java.util.Set;
 
@@ -184,9 +185,25 @@ public abstract class DelegatingDeserializer
     public void collectAllPropertyNamesTo(Set<String> names) {
     	_delegatee.collectAllPropertyNamesTo(names);
     }
+
+    @Override // @since 3.4
+    public void collectAllPropertyNamesTo(Set<String> names,
+            List<NameTransformer> acceptAllTransformers) {
+        _delegatee.collectAllPropertyNamesTo(names, acceptAllTransformers);
+    }
+
+    @Override // @since 3.4
+    public NameTransformer getUnwrappingNameTransformer() {
+        return _delegatee.getUnwrappingNameTransformer();
+    }
     
     @Override
     public boolean hasAnySetter() {
     	return _delegatee.hasAnySetter();
+    }
+
+    @Override // @since 3.4
+    public void collectCaseInsensitivePropertyNamesTo(Set<String> names) {
+        _delegatee.collectCaseInsensitivePropertyNamesTo(names);
     }
 }
